@@ -587,6 +587,34 @@ pub async fn unlock_codex_model_picker() -> Result<CodexModelPickerUnlockResult,
     crate::codex_desktop::unlock_codex_model_picker().await
 }
 
+/// 把当前 MultiRouter 模型目录注入已安装的 VSCode Codex 扩展 webview。
+///
+/// 这是文件级 renderer 补丁；VS Code 已经打开的 webview 不会立即刷新。
+#[tauri::command]
+pub async fn apply_vscode_codex_model_picker(
+) -> Result<crate::vscode_codex::VscodeCodexModelPickerPatchOutcome, String> {
+    tauri::async_runtime::spawn_blocking(crate::vscode_codex::apply_vscode_codex_model_picker_patch)
+        .await
+        .map_err(|error| format!("VSCode Codex 模型补丁任务执行失败: {error}"))?
+}
+
+/// 从 VSCode Codex 扩展中移除由 CCSwitchMulti 管理的模型候选补丁。
+#[tauri::command]
+pub async fn remove_vscode_codex_model_picker(
+) -> Result<crate::vscode_codex::VscodeCodexPatchStatus, String> {
+    tauri::async_runtime::spawn_blocking(
+        crate::vscode_codex::remove_vscode_codex_model_picker_patch,
+    )
+    .await
+    .map_err(|error| format!("VSCode Codex 模型补丁移除任务执行失败: {error}"))?
+}
+
+/// 返回当前 VSCode Codex 扩展的模型补丁状态。
+#[tauri::command]
+pub fn get_vscode_codex_model_picker_status() -> crate::vscode_codex::VscodeCodexPatchStatus {
+    crate::vscode_codex::get_vscode_codex_model_picker_status()
+}
+
 /// 显式把 Codex 历史 provider 桶同步到 MultiRouter 的 `custom` 运行桶。
 ///
 /// 该命令会备份并重写本机 Codex session/jsonl 与 state sqlite；前端必须由用户主动触发，

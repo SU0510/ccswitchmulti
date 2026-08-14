@@ -46,15 +46,15 @@ struct CodexAppCompatibilityEvidence {
 /// 注入脚本需要的模型目录投影，避免把整个 catalog 私有字段泄漏到 renderer。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CodexModelCatalogProjection {
-    default_model: Option<String>,
-    model_names: Vec<String>,
-    models: Vec<Value>,
+pub(crate) struct CodexModelCatalogProjection {
+    pub(crate) default_model: Option<String>,
+    pub(crate) model_names: Vec<String>,
+    pub(crate) models: Vec<Value>,
 }
 
 impl CodexModelCatalogProjection {
     /// 构造不含路由模型的兼容投影，使历史目录修复不依赖 CCSM 模型目录是否已生成。
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             default_model: None,
             model_names: Vec::new(),
@@ -189,7 +189,8 @@ fn codex_desktop_executable_not_found_message() -> String {
 }
 
 /// 从 cc-switch 生成的 catalog 中读取模型名和 renderer 需要的最小描述。
-fn load_cc_switch_model_catalog_projection() -> Result<CodexModelCatalogProjection, String> {
+pub(crate) fn load_cc_switch_model_catalog_projection(
+) -> Result<CodexModelCatalogProjection, String> {
     let catalog_path = crate::codex_config::get_codex_model_catalog_path();
     let default_model = read_current_codex_default_model();
     let mut candidates = Vec::new();
@@ -613,7 +614,7 @@ fn cdp_command_result(response: Value, method: &str) -> Result<Value, String> {
 }
 
 /// 构造 renderer 注入脚本：触发新版本地历史目录同步，并修复模型白名单和缓存。
-fn build_model_picker_unlock_script(catalog: &CodexModelCatalogProjection) -> String {
+pub(crate) fn build_model_picker_unlock_script(catalog: &CodexModelCatalogProjection) -> String {
     let payload = serde_json::to_string(catalog).unwrap_or_else(|_| "{}".to_string());
     format!(
         r#"

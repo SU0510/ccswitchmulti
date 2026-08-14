@@ -3767,6 +3767,20 @@ impl ProxyService {
                 Ok(result) => log::warn!("Codex Desktop 模型菜单白名单未注入: {}", result.message),
                 Err(error) => log::warn!("Codex Desktop 模型菜单白名单注入失败: {error}"),
             }
+
+            match tauri::async_runtime::spawn_blocking(
+                crate::vscode_codex::apply_vscode_codex_model_picker_patch,
+            )
+            .await
+            {
+                Ok(Ok(outcome)) => log::info!(
+                    "VSCode Codex 模型菜单补丁已更新，extensions={}, models={}",
+                    outcome.extension_count,
+                    outcome.model_count
+                ),
+                Ok(Err(error)) => log::warn!("VSCode Codex 模型菜单补丁更新失败: {error}"),
+                Err(error) => log::warn!("VSCode Codex 模型菜单补丁任务失败: {error}"),
+            }
         });
     }
 

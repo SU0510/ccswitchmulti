@@ -345,11 +345,17 @@ pub async fn set_common_config_snippet(
 
     if matches!(app_type.as_str(), "claude" | "codex" | "gemini") {
         let app = AppType::from_str(&app_type).map_err(|e| e.to_string())?;
+        let is_codex = matches!(app, AppType::Codex);
         crate::services::provider::ProviderService::sync_current_provider_for_app(
             state.inner(),
             app,
         )
         .map_err(|e| e.to_string())?;
+        if is_codex {
+            if let Err(error) = crate::vscode_codex::apply_vscode_codex_model_picker_patch() {
+                log::warn!("VSCode Codex 模型菜单补丁同步失败: {error}");
+            }
+        }
     }
 
     if app_type == "omo"

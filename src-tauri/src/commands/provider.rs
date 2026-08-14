@@ -66,8 +66,15 @@ pub fn update_provider(
     #[allow(non_snake_case)] originalId: Option<String>,
 ) -> Result<bool, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::update(state.inner(), app_type, originalId.as_deref(), provider)
-        .map_err(|e| e.to_string())
+    let is_codex = matches!(app_type, AppType::Codex);
+    let updated = ProviderService::update(state.inner(), app_type, originalId.as_deref(), provider)
+        .map_err(|e| e.to_string())?;
+    if is_codex {
+        if let Err(error) = crate::vscode_codex::apply_vscode_codex_model_picker_patch() {
+            log::warn!("VSCode Codex 模型菜单补丁更新失败: {error}");
+        }
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -122,7 +129,15 @@ pub async fn switch_provider(
         let state = app_handle
             .try_state::<AppState>()
             .ok_or_else(|| "应用状态不可用".to_string())?;
-        switch_provider_internal(state.inner(), app_type, &id).map_err(|e| e.to_string())
+        let is_codex = matches!(app_type, AppType::Codex);
+        let result =
+            switch_provider_internal(state.inner(), app_type, &id).map_err(|e| e.to_string())?;
+        if is_codex {
+            if let Err(error) = crate::vscode_codex::apply_vscode_codex_model_picker_patch() {
+                log::warn!("VSCode Codex 模型菜单补丁更新失败: {error}");
+            }
+        }
+        Ok(result)
     })
     .await
     .map_err(|e| format!("供应商切换任务执行失败: {e}"))?

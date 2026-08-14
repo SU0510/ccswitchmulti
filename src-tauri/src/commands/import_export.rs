@@ -65,6 +65,9 @@ pub async fn sync_current_providers_live(state: State<'_, AppState>) -> Result<V
     tauri::async_runtime::spawn_blocking(move || {
         let app_state = AppState::new(db);
         ProviderService::sync_current_to_live(&app_state)?;
+        if let Err(error) = crate::vscode_codex::apply_vscode_codex_model_picker_patch() {
+            log::warn!("VSCode Codex 模型菜单补丁同步失败: {error}");
+        }
         Ok::<_, AppError>(json!({
             "success": true,
             "message": "Live configuration synchronized"

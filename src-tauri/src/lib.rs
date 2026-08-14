@@ -39,6 +39,7 @@ mod store;
 mod tray;
 mod usage_events;
 mod usage_script;
+mod vscode_codex;
 
 pub use app_config::{AppType, InstalledSkill, McpApps, McpServer, MultiAppConfig, SkillApps};
 pub use codex_config::{
@@ -1552,6 +1553,9 @@ pub fn run() {
             commands::get_proxy_status,
             commands::diagnose_codex_multirouter,
             commands::unlock_codex_model_picker,
+            commands::apply_vscode_codex_model_picker,
+            commands::remove_vscode_codex_model_picker,
+            commands::get_vscode_codex_model_picker_status,
             commands::sync_codex_history_to_multirouter,
             commands::repair_codex_history_visibility,
             commands::list_codex_history_sessions,
