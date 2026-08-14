@@ -99,11 +99,139 @@ fn build_vscode_model_picker_patch_script(catalog: &CodexModelCatalogProjection)
     return patchModelListResult(message.result);
   }};
 
+  // VSCode 扩展主进程会对大于约 4MB 的消息做 codex-host-chunked-message-v1 分片。
+  // model/list 每个条目都携带大段系统提示词，几乎总是超过该阈值，因此必须在这里
+  // 自己重组 start/chunk/end 流，等 end 帧完成后再改写 message.result。
+  class ChunkAssembler {{
+    stack = [];
+    root = undefined;
+    rootSet = false;
+    stringChunks = null;
+    stringTarget = null;
+
+    setKey(key) {{
+      const top = this.stack[this.stack.length - 1];
+      if (!top || top.type !== "object" || top.key != null) {{
+        throw new Error("chunked message key was outside an object");
+      }}
+      top.key = key;
+    }}
+
+    saveValue(value) {{
+      const top = this.stack[this.stack.length - 1];
+      if (!top) {{
+        if (this.rootSet) throw new Error("chunked message contained multiple root values");
+        this.root = value;
+        this.rootSet = true;
+        return;
+      }}
+      if (top.type === "array") {{
+        top.value.push(value);
+        return;
+      }}
+      if (top.key == null) throw new Error("chunked message object value had no key");
+      Object.defineProperty(top.value, top.key, {{
+        configurable: true,
+        enumerable: true,
+        value,
+        writable: true,
+      }});
+      top.key = null;
+    }}
+
+    consume(tokens) {{
+      for (const token of tokens) {{
+        switch (token.type) {{
+          case "array-start": {{
+            const value = [];
+            this.saveValue(value);
+            this.stack.push({{ type: "array", value }});
+            break;
+          }}
+          case "object-start": {{
+            const value = {{}};
+            this.saveValue(value);
+            this.stack.push({{ type: "object", value, key: null }});
+            break;
+          }}
+          case "container-end": {{
+            if (!this.stack.pop()) throw new Error("chunked message had an unmatched container end");
+            break;
+          }}
+          case "key": {{
+            this.setKey(token.value);
+            break;
+          }}
+          case "value": {{
+            this.saveValue(token.value);
+            break;
+          }}
+          case "string-start": {{
+            if (this.stringChunks != null) throw new Error("chunked message had nested string chunks");
+            this.stringChunks = [];
+            this.stringTarget = token.target;
+            break;
+          }}
+          case "string-chunk": {{
+            if (this.stringChunks == null) throw new Error("chunked message string chunk had no start");
+            this.stringChunks.push(token.value);
+            break;
+          }}
+          case "string-end": {{
+            if (this.stringChunks == null || this.stringTarget == null) {{
+              throw new Error("chunked message string end had no start");
+            }}
+            const value = this.stringChunks.join("");
+            this.stringChunks = null;
+            const target = this.stringTarget;
+            this.stringTarget = null;
+            if (target === "key") this.setKey(value);
+            else this.saveValue(value);
+            break;
+          }}
+        }}
+      }}
+    }}
+
+    finish() {{
+      if (!this.rootSet || this.stack.length > 0 || this.stringChunks != null) {{
+        throw new Error("chunked message ended before its value was complete");
+      }}
+      return this.root;
+    }}
+  }}
+
+  const chunkAssemblers = new Map();
+  const handleHostMessage = (data) => {{
+    if (data?.marker !== "codex-host-chunked-message-v1") {{
+      patchResponse(data);
+      return;
+    }}
+
+    if (data.kind === "start") {{
+      chunkAssemblers.set(data.transferId, new ChunkAssembler());
+      return;
+    }}
+
+    const assembler = chunkAssemblers.get(data.transferId);
+    if (!assembler) return;
+    if (data.kind === "chunk") {{
+      assembler.consume(data.tokens || []);
+      return;
+    }}
+    if (data.kind === "end") {{
+      chunkAssemblers.delete(data.transferId);
+      const message = assembler.finish();
+      state.lastMessage = message;
+      patchResponse(message);
+    }}
+  }};
+
   window.addEventListener(
     "message",
     (event) => {{
       try {{
-        patchResponse(event?.data);
+        handleHostMessage(event?.data);
       }} catch (error) {{
         state.errors.push(String(error?.stack || error?.message || error));
       }}
@@ -487,5 +615,98 @@ JSON.stringify(eventData.message.result.data);
             .expect("patched model list")
             .iter()
             .all(|model| model["hidden"] == false));
+    }
+
+    #[test]
+    fn vscode_model_picker_script_reassembles_chunked_mcp_response() {
+        let catalog = CodexModelCatalogProjection {
+            default_model: Some("deepseek-v4-pro".to_string()),
+            model_names: vec!["deepseek-v4-pro".to_string(), "gpt-5.6-sol".to_string()],
+            models: vec![
+                serde_json::json!({
+                    "model": "deepseek-v4-pro",
+                    "hidden": false,
+                    "displayName": "DeepSeek V4 Pro"
+                }),
+                serde_json::json!({
+                    "model": "gpt-5.6-sol",
+                    "hidden": false,
+                    "displayName": "GPT-5.6-Sol"
+                }),
+            ],
+        };
+        let patch_script = build_vscode_model_picker_patch_script(&catalog);
+        let eval_script = format!(
+            r#"
+let window = {{
+  addEventListener(type, handler) {{
+    if (type === "message") this.handler = handler;
+  }},
+}};
+{patch_script}
+const tokens = [
+  {{ type: "object-start" }},
+  {{ type: "key", value: "type" }},
+  {{ type: "value", value: "mcp-response" }},
+  {{ type: "key", value: "message" }},
+  {{ type: "object-start" }},
+  {{ type: "key", value: "id" }},
+  {{ type: "value", value: "model-list-1" }},
+  {{ type: "key", value: "result" }},
+  {{ type: "object-start" }},
+  {{ type: "key", value: "data" }},
+  {{ type: "array-start" }},
+  {{ type: "object-start" }},
+  {{ type: "key", value: "model" }},
+  {{ type: "value", value: "gpt-5.6-sol" }},
+  {{ type: "key", value: "hidden" }},
+  {{ type: "value", value: true }},
+  {{ type: "container-end" }},
+  {{ type: "container-end" }},
+  {{ type: "container-end" }},
+  {{ type: "container-end" }},
+  {{ type: "container-end" }},
+];
+window.handler({{ data: {{
+  marker: "codex-host-chunked-message-v1",
+  kind: "start",
+  transferId: "t-model-list",
+  sequence: 0,
+}} }});
+window.handler({{ data: {{
+  marker: "codex-host-chunked-message-v1",
+  kind: "chunk",
+  transferId: "t-model-list",
+  sequence: 1,
+  tokens,
+}} }});
+window.handler({{ data: {{
+  marker: "codex-host-chunked-message-v1",
+  kind: "end",
+  transferId: "t-model-list",
+  sequence: 2,
+}} }});
+JSON.stringify(window.__ccSwitchVscodeCodexModelPickerV1.lastMessage.message.result.data);
+"#
+        );
+
+        let runtime = rquickjs::Runtime::new().expect("create JavaScript runtime");
+        let context = rquickjs::Context::full(&runtime).expect("create JavaScript context");
+        let result = context.with(|ctx| {
+            let json_text: String = ctx
+                .eval(eval_script)
+                .expect("execute chunked VSCode model picker patch");
+            serde_json::from_str::<serde_json::Value>(&json_text)
+                .expect("parse chunked VSCode model picker patch result")
+        });
+
+        let models = result.as_array().expect("patched model list");
+        assert!(
+            models
+                .iter()
+                .any(|model| model["model"] == "deepseek-v4-pro"),
+            "custom model should be injected"
+        );
+        assert!(models.iter().all(|model| model["hidden"] == false));
     }
 }
