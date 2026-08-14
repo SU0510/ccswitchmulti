@@ -99,6 +99,61 @@ fn build_vscode_model_picker_patch_script(catalog: &CodexModelCatalogProjection)
     return patchModelListResult(message.result);
   }};
 
+  // VS Code Codex 的模型候选在 webview 内还有一层白名单：它读取 Statsig 动态配置
+  // 107580212 里的 available_models / use_hidden_models / default_model。若
+  // use_hidden_models 为 true，只有 available_models 里的模型会显示，即使下面的
+  // hidden:false 已生效。这里必须同时放开这层门，否则自定义模型仍会被前端过滤掉。
+  const patchStatsigConfig = (config) => {{
+    const value = config?.value;
+    if (!value || typeof value !== "object") return config;
+    const available = Array.isArray(value.available_models) ? [...value.available_models] : [];
+    let changed = false;
+    for (const name of modelNames()) {{
+      if (!available.includes(name)) {{
+        available.push(name);
+        changed = true;
+      }}
+    }}
+    const nextValue = {{
+      ...value,
+      available_models: available,
+      use_hidden_models: false,
+      default_model: (modelNames().length ? modelNames()[0] : undefined) ?? value.default_model,
+    }};
+    if (changed || nextValue.use_hidden_models !== false || nextValue.default_model !== value.default_model) {{
+      try {{
+        config.value = nextValue;
+      }} catch {{
+        return {{ ...config, value: nextValue }};
+      }}
+    }}
+    return config;
+  }};
+  const statsigClients = () => {{
+    const root = window.__STATSIG__ || globalThis.__STATSIG__;
+    if (!root || typeof root !== "object") return [];
+    const clients = [root.firstInstance, typeof root.instance === "function" ? root.instance() : null];
+    if (root.instances && typeof root.instances === "object") {{
+      clients.push(...Object.values(root.instances));
+    }}
+    return clients.filter((client, index, array) =>
+      client && typeof client === "object" && array.indexOf(client) === index,
+    );
+  }};
+  const patchStatsig = () => {{
+    for (const client of statsigClients()) {{
+      if (typeof client.getDynamicConfig !== "function") continue;
+      if (!client.__ccSwitchModelWhitelistPatched) {{
+        const original = client.getDynamicConfig.bind(client);
+        client.getDynamicConfig = (name, options) => patchStatsigConfig(original(name, options));
+        client.__ccSwitchModelWhitelistPatched = true;
+      }}
+      try {{
+        patchStatsigConfig(client.getDynamicConfig("107580212", {{ disableExposureLog: true }}));
+      }} catch {{}}
+    }}
+  }};
+
   // VSCode 扩展主进程会对大于约 4MB 的消息做 codex-host-chunked-message-v1 分片。
   // model/list 每个条目都携带大段系统提示词，几乎总是超过该阈值，因此必须在这里
   // 自己重组 start/chunk/end 流，等 end 帧完成后再改写 message.result。
@@ -238,6 +293,11 @@ fn build_vscode_model_picker_patch_script(catalog: &CodexModelCatalogProjection)
     }},
     true,
   );
+
+  patchStatsig();
+  if (!state.statsigInterval && typeof setInterval === "function") {{
+    state.statsigInterval = setInterval(patchStatsig, 1500);
+  }}
 }})()
 "#
     )
@@ -708,5 +768,70 @@ JSON.stringify(window.__ccSwitchVscodeCodexModelPickerV1.lastMessage.message.res
             "custom model should be injected"
         );
         assert!(models.iter().all(|model| model["hidden"] == false));
+    }
+
+    #[test]
+    fn vscode_model_picker_script_unlocks_statsig_model_gate() {
+        let catalog = CodexModelCatalogProjection {
+            default_model: Some("deepseek-v4-pro".to_string()),
+            model_names: vec!["deepseek-v4-pro".to_string(), "gpt-5.6-sol".to_string()],
+            models: vec![serde_json::json!({
+                "model": "deepseek-v4-pro",
+                "hidden": false,
+            })],
+        };
+        let patch_script = build_vscode_model_picker_patch_script(&catalog);
+        let eval_script = format!(
+            r#"
+let config = {{
+  value: {{
+    available_models: ["gpt-5.6-sol"],
+    use_hidden_models: true,
+    default_model: "gpt-5.6-sol",
+  }},
+}};
+const statsig = {{
+  firstInstance: {{
+    getDynamicConfig(name) {{
+      if (name === "107580212") return config;
+      return null;
+    }},
+  }},
+  instance() {{ return null; }},
+}};
+let window = {{
+  __STATSIG__: statsig,
+  addEventListener() {{}},
+  setInterval() {{}},
+}};
+{patch_script}
+JSON.stringify({{
+  use_hidden_models: config.value.use_hidden_models,
+  available_models: config.value.available_models,
+  default_model: config.value.default_model,
+}});
+"#
+        );
+
+        let runtime = rquickjs::Runtime::new().expect("create JavaScript runtime");
+        let context = rquickjs::Context::full(&runtime).expect("create JavaScript context");
+        let result = context.with(|ctx| {
+            let json_text: String = ctx
+                .eval(eval_script)
+                .expect("execute VSCode Statsig model gate patch");
+            serde_json::from_str::<serde_json::Value>(&json_text)
+                .expect("parse VSCode Statsig model gate patch result")
+        });
+
+        assert_eq!(result["use_hidden_models"], serde_json::Value::Bool(false));
+        assert!(result["available_models"]
+            .as_array()
+            .expect("available_models is an array")
+            .iter()
+            .any(|name| name == "deepseek-v4-pro"));
+        assert_eq!(
+            result["default_model"],
+            serde_json::Value::String("deepseek-v4-pro".to_string())
+        );
     }
 }
