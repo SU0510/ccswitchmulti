@@ -1,4 +1,4 @@
-use crate::codex_desktop::{build_model_picker_unlock_script, CodexModelCatalogProjection};
+use crate::codex_desktop::CodexModelCatalogProjection;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,110 @@ const INJECTION_MARKER: &str = "<!-- CCSWITCHMULTI-VSCODE-CODEX-MODEL-PICKER -->
 
 fn injection_block() -> String {
     format!("{INJECTION_MARKER}\n<script type=\"module\" src=\"{PATCH_SCRIPT_SRC}\"></script>")
+}
+
+fn build_vscode_model_picker_patch_script(catalog: &CodexModelCatalogProjection) -> String {
+    let payload = serde_json::to_string(catalog).unwrap_or_else(|_| "{}".to_string());
+    format!(
+        r#"
+(() => {{
+  const payload = {payload};
+  const patchKey = "__ccSwitchVscodeCodexModelPickerV1";
+  const state = window[patchKey] || {{ errors: [] }};
+  if (state.installed) return;
+  state.installed = true;
+  window[patchKey] = state;
+
+  const reasoningEfforts = () => ["low", "medium", "high", "xhigh"].map((reasoningEffort) => ({{
+    reasoningEffort,
+    description: `${{reasoningEffort}} effort`,
+  }}));
+  const modelNames = () => Array.from(new Set(
+    [payload.defaultModel, ...(payload.modelNames || [])]
+      .filter((name) => typeof name === "string" && name.trim())
+      .map((name) => name.trim()),
+  ));
+  const isModelArray = (value, allowEmpty = false) =>
+    Array.isArray(value) &&
+    (allowEmpty || value.length > 0) &&
+    value.every((item) => item && typeof item === "object" && typeof item.model === "string");
+  const descriptorFor = (name) => {{
+    const existing = (payload.models || []).find(
+      (model) => model && (model.model === name || model.slug === name || model.id === name || model.name === name),
+    ) || {{}};
+    const displayName = existing.displayName || existing.display_name || name;
+    return {{
+      ...existing,
+      model: name,
+      id: name,
+      slug: name,
+      name,
+      displayName,
+      hidden: false,
+      isDefault: name === payload.defaultModel,
+      defaultReasoningEffort: existing.defaultReasoningEffort || existing.default_reasoning_effort || "medium",
+      supportedReasoningEfforts: existing.supportedReasoningEfforts || reasoningEfforts(),
+    }};
+  }};
+  const patchModelArray = (models, allowEmpty = false) => {{
+    if (!isModelArray(models, allowEmpty)) return false;
+    const known = new Map(models.map((model) => [model.model, model]));
+    let changed = false;
+    for (const model of models) {{
+      if (modelNames().includes(model.model) && model.hidden !== false) {{
+        model.hidden = false;
+        changed = true;
+      }}
+    }}
+    for (const name of modelNames()) {{
+      if (!known.has(name)) {{
+        models.push(descriptorFor(name));
+        changed = true;
+        continue;
+      }}
+      const model = known.get(name);
+      if (name === payload.defaultModel && model.isDefault !== true) {{
+        model.isDefault = true;
+        changed = true;
+      }}
+    }}
+    return changed;
+  }};
+  const patchModelListResult = (result) => {{
+    if (result == null) return false;
+    let changed = false;
+    if (Array.isArray(result) && patchModelArray(result, true)) changed = true;
+    if (Array.isArray(result?.data) && patchModelArray(result.data, true)) changed = true;
+    if (Array.isArray(result?.models) && patchModelArray(result.models, true)) changed = true;
+    if (Array.isArray(result?.result) && patchModelArray(result.result, true)) changed = true;
+    if (Array.isArray(result?.result?.data) && patchModelArray(result.result.data, true)) changed = true;
+    if (Array.isArray(result?.result?.models) && patchModelArray(result.result.models, true)) changed = true;
+    if (Array.isArray(result?.pages?.[0]?.data) && patchModelArray(result.pages[0].data, true)) changed = true;
+    if (Array.isArray(result?.message?.result?.data) && patchModelArray(result.message.result.data, true)) changed = true;
+    if (Array.isArray(result?.message?.result?.models) && patchModelArray(result.message.result.models, true)) changed = true;
+    return changed;
+  }};
+  const patchResponse = (data) => {{
+    if (data?.type !== "mcp-response") return false;
+    const message = data.message || data.response;
+    if (!message || message.error) return false;
+    return patchModelListResult(message.result);
+  }};
+
+  window.addEventListener(
+    "message",
+    (event) => {{
+      try {{
+        patchResponse(event?.data);
+      }} catch (error) {{
+        state.errors.push(String(error?.stack || error?.message || error));
+      }}
+    }},
+    true,
+  );
+}})()
+"#
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,7 +197,7 @@ pub fn apply_vscode_codex_model_picker_patch() -> Result<VscodeCodexModelPickerP
 {
     let catalog = crate::codex_desktop::load_cc_switch_model_catalog_projection()
         .unwrap_or_else(|_| CodexModelCatalogProjection::empty());
-    let script = build_model_picker_unlock_script(&catalog);
+    let script = build_vscode_model_picker_patch_script(&catalog);
     let extensions = discover_vscode_codex_extensions();
     let model_names = catalog.model_names.clone();
     let mut statuses = Vec::new();
@@ -315,5 +419,73 @@ mod tests {
         let discovered = discover_vscode_codex_extensions_in_roots(&[root.path().to_path_buf()]);
         assert_eq!(discovered.len(), 1);
         assert!(discovered[0].ends_with("openai.chatgpt-99.0.0"));
+    }
+
+    #[test]
+    fn vscode_model_picker_script_patches_untracked_mcp_response() {
+        let catalog = CodexModelCatalogProjection {
+            default_model: Some("deepseek-v4-pro".to_string()),
+            model_names: vec!["deepseek-v4-pro".to_string(), "gpt-5.6-sol".to_string()],
+            models: vec![
+                serde_json::json!({
+                    "model": "deepseek-v4-pro",
+                    "hidden": false,
+                    "displayName": "DeepSeek V4 Pro"
+                }),
+                serde_json::json!({
+                    "model": "gpt-5.6-sol",
+                    "hidden": false,
+                    "displayName": "GPT-5.6-Sol"
+                }),
+            ],
+        };
+        let patch_script = build_vscode_model_picker_patch_script(&catalog);
+        let eval_script = format!(
+            r#"
+let window = {{
+  addEventListener(type, handler) {{
+    if (type === "message") this.handler = handler;
+  }},
+}};
+{patch_script}
+const eventData = {{
+  type: "mcp-response",
+  hostId: "local",
+  message: {{
+    id: "model-list-1",
+    result: {{
+      data: [{{ model: "gpt-5.6-sol", hidden: true }}],
+    }},
+  }},
+}};
+window.handler({{ data: eventData }});
+JSON.stringify(eventData.message.result.data);
+"#
+        );
+
+        let runtime = rquickjs::Runtime::new().expect("create JavaScript runtime");
+        let context = rquickjs::Context::full(&runtime).expect("create JavaScript context");
+        let result = context.with(|ctx| {
+            let json_text: String = ctx
+                .eval(eval_script)
+                .expect("execute VSCode model picker patch");
+            serde_json::from_str::<serde_json::Value>(&json_text)
+                .expect("parse VSCode model picker patch result")
+        });
+
+        assert_eq!(
+            result
+                .as_array()
+                .and_then(|models| models
+                    .iter()
+                    .find(|model| model["model"] == "deepseek-v4-pro"))
+                .and_then(|model| model.get("isDefault")),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert!(result
+            .as_array()
+            .expect("patched model list")
+            .iter()
+            .all(|model| model["hidden"] == false));
     }
 }
